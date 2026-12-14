@@ -2567,9 +2567,7 @@ class ClimateFiller():
                     return
                 print("Found missing data for {} in year(s): {}".format(column_to_fill_name, years))  
                 self.download_era5_land_data_by_years(era5_land_variables, datetime.datetime(min(years), 1, 1), datetime.datetime(max(years), 12, 31))
-                            
-                from data_science_toolkit.gis import GIS
-                gis = GIS()
+
                 data = DataFrame()
                 
                 if canonical_column_to_fill_name == 'ta':
@@ -5132,6 +5130,12 @@ class ClimateFiller():
 
         If the requested lon/lat falls on a masked/ocean pixel, snap to the nearest
         valid land pixel within max_search_m.
+
+        Both the check and the search run in ERA5-Land's native grid, the grid the time
+        series extraction (reduceRegions without a scale) reads. scale is kept for
+        compatibility and is not used: sampling a coastal point at a 11132 m scale in
+        EPSG:4326 can land on a valid pixel while the native-grid pixel is masked, which
+        then exports a time series with no value column.
         """
         if isinstance(variables, str):
             variables = [variables]
@@ -5167,10 +5171,11 @@ class ClimateFiller():
                 f"Could not load an ERA5-Land probe image for {start_str} to {end_str}."
             )
 
+        native_projection = probe.projection()
         direct = probe.reduceRegion(
             reducer=ee.Reducer.first(),
             geometry=requested_point,
-            scale=scale,
+            crs=native_projection,
             bestEffort=True,
             maxPixels=10**6,
         )
@@ -5186,7 +5191,7 @@ class ClimateFiller():
         search_region = requested_point.buffer(max_search_m)
         samples = probe.sample(
             region=search_region,
-            scale=scale,
+            projection=native_projection,
             geometries=True,
             dropNulls=True,
             tileScale=4,
@@ -5229,6 +5234,60 @@ class ClimateFiller():
             snapped_lat,
         )
         return ee.Geometry.Point([snapped_lon, snapped_lat])
+
+    @staticmethod
+    def _era5_export_error(path):
+        """
+        Return the Earth Engine error ({'code', 'message'}) a geemap export wrote instead of data,
+        {'code': None, ...} when no file was written, or None when the file holds data.
+
+        geemap.ee_export_vector writes the HTTP response body as is, so a rejected request
+        (e.g. 429 concurrency limit) leaves a JSON error document under the CSV name.
+        """
+        if not os.path.exists(path):
+            return {'code': None, 'message': 'the export wrote no file'}
+        with open(path, 'rb') as handle:
+            head = handle.read(4096).lstrip()
+        if not head.startswith(b'{'):
+            return None
+        try:
+            with open(path, encoding='utf-8') as handle:
+                error = json.load(handle).get('error', {})
+        except (ValueError, AttributeError):
+            return {'code': None, 'message': head[:200].decode('utf-8', 'replace')}
+        return {'code': error.get('code'), 'message': error.get('message', str(error))}
+
+    def _era5_export_vector_with_retry(self, collection, cache_path, max_attempts=6):
+        """
+        Export an EE FeatureCollection to cache_path with geemap, retrying with backoff when
+        Earth Engine rejects the request (429 concurrency limit, 5xx), the request fails
+        (geemap raises e.g. a read timeout as ValueError) or no file is written.
+
+        An error document is never left as a cache: it is removed before each retry and
+        before the final RuntimeError.
+        """
+        retryable_codes = {None, 429, 500, 502, 503, 504}
+        for attempt in range(1, max_attempts + 1):
+            try:
+                geemap.ee_export_vector(collection, filename=cache_path)
+                error = self._era5_export_error(cache_path)
+            except Exception as exc:
+                error = {'code': None, 'message': f"{type(exc).__name__}: {exc}"}
+            if error is None:
+                return cache_path
+            if os.path.exists(cache_path):
+                os.remove(cache_path)
+            if error['code'] not in retryable_codes or attempt == max_attempts:
+                raise RuntimeError(
+                    f"ERA5-Land export failed for {cache_path} after {attempt} attempt(s): "
+                    f"code={error['code']}: {error['message']}"
+                )
+            wait_seconds = min(120, 5 * 2 ** (attempt - 1)) + random.uniform(0, 5)
+            print(
+                f"[download_era5_land_data_by_years] Earth Engine export rejected "
+                f"(code={error['code']}); retry {attempt}/{max_attempts - 1} in {wait_seconds:.0f}s: {cache_path}"
+            )
+            time.sleep(wait_seconds)
 
     @_with_gee_project_failover
     def download_era5_land_data_by_years(self, variables, start_date, end_date):
@@ -5293,7 +5352,7 @@ class ClimateFiller():
             task.start()
 
             # Export the TS locally from Google Drive / EE
-            geemap.ee_export_vector(flattened_collection, filename=cache_path)
+            self._era5_export_vector_with_retry(flattened_collection, cache_path)
             temp_data = DataFrame(cache_path)
             temp_data.rename_columns({'system:index': 'datetime'})
             temp_data.column_to_date('datetime', extraction_func=self.extract_datetime)

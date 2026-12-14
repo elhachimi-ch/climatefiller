@@ -2413,3 +2413,51 @@ def test_eto_estimation_daily_batch_forwards_doy_column_name(tmp_path, monkeypat
     cf.eto_estimation_daily_batch(str(input_dir), str(output_dir), methods_list=['hs'], datetime_format='%Y-%m-%d')
 
     assert doys == [100, 101]
+
+
+def test_era5_export_retries_on_429_and_never_keeps_an_error_document(tmp_path, monkeypatch):
+    os.environ.setdefault('GEE_PROJECT', 'dummy')
+    cf = ClimateFiller(backend='local')
+    cache_path = str(tmp_path / 'era5_cache.csv')
+    responses = [
+        '{\n  "error": {"code": 429, "message": "Too Many Requests: concurrency limit exceeded", "status": "RESOURCE_EXHAUSTED"}\n}\n',
+        None,  # geemap printed an error and wrote no file
+        ValueError('Read timed out. (read timeout=300)'),  # geemap re-raises request errors
+        'system:index,first\n20160101T00_0,1.0\n',
+    ]
+    calls = []
+
+    def fake_export(collection, filename):
+        body = responses[len(calls)]
+        calls.append(filename)
+        if isinstance(body, Exception):
+            raise body
+        if body is not None:
+            with open(filename, 'w', encoding='utf-8') as handle:
+                handle.write(body)
+
+    sleeps = []
+    monkeypatch.setattr(climatefiller_module.geemap, 'ee_export_vector', fake_export, raising=False)
+    monkeypatch.setattr(climatefiller_module.time, 'sleep', sleeps.append)
+
+    assert cf._era5_export_vector_with_retry(object(), cache_path) == cache_path
+    assert len(calls) == 4 and len(sleeps) == 3
+    assert open(cache_path, encoding='utf-8').read().startswith('system:index,first')
+
+
+def test_era5_export_raises_on_non_retryable_error_and_removes_the_file(tmp_path, monkeypatch):
+    os.environ.setdefault('GEE_PROJECT', 'dummy')
+    cf = ClimateFiller(backend='local')
+    cache_path = str(tmp_path / 'era5_cache.csv')
+
+    def fake_export(collection, filename):
+        with open(filename, 'w', encoding='utf-8') as handle:
+            handle.write('{"error": {"code": 400, "message": "Bad request"}}')
+
+    monkeypatch.setattr(climatefiller_module.geemap, 'ee_export_vector', fake_export, raising=False)
+    monkeypatch.setattr(climatefiller_module.time, 'sleep', lambda seconds: None)
+
+    with pytest.raises(RuntimeError, match='code=400: Bad request'):
+        cf._era5_export_vector_with_retry(object(), cache_path)
+    assert not os.path.exists(cache_path)
+    assert ClimateFiller._era5_export_error(cache_path)['code'] is None
