@@ -1,3 +1,4 @@
+import os
 from os import listdir
 from os.path import isfile, join
 from time import sleep
@@ -42,6 +43,46 @@ class Lib:
     
     def __init__(self, *args, **kwargs):
         pass
+
+    @staticmethod
+    def list_files_in_folder(folder_path, file_extension=None, prefix=None, recursive=False, full_path=True):
+        """
+        List the files in a folder, sorted by name.
+
+        Parameters:
+        folder_path (str or os.PathLike): Folder to scan.
+        file_extension (str or iterable of str, optional): Keep only files with these extensions,
+            case-insensitive, with or without the leading dot (e.g. 'csv' or ['.csv', '.parquet']).
+            None keeps every file.
+        prefix (str, optional): Keep only files whose name starts with this prefix.
+        recursive (bool): Also scan sub-folders. Default False.
+        full_path (bool): Return full paths (True) or paths relative to folder_path (False).
+
+        Returns:
+        list of str: The matching file paths.
+        """
+        if not os.path.isdir(folder_path):
+            raise ValueError(f"folder_path does not exist or is not a folder: {folder_path}")
+
+        extensions = None
+        if file_extension is not None:
+            if isinstance(file_extension, str):
+                file_extension = [file_extension]
+            extensions = {('.' + ext.lstrip('.')).lower() for ext in file_extension}
+
+        files = []
+        for root, dirs, names in os.walk(folder_path):
+            for name in names:
+                if prefix is not None and not name.startswith(prefix):
+                    continue
+                if extensions is not None and os.path.splitext(name)[1].lower() not in extensions:
+                    continue
+                path = os.path.join(root, name)
+                files.append(path if full_path else os.path.relpath(path, folder_path))
+            if not recursive:
+                break
+
+        return sorted(files)
 
     # --- Unit helpers for ETo methods -------------------------------------------------
     # Expected FAO-56 daily targets: ta °C, rh %, ws m/s, rs MJ/m2/day.

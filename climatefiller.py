@@ -38,6 +38,9 @@ if not LOGGER.handlers:
 
 
 _GEE_FAILOVER_LOCAL = threading.local()
+# Serializes ML error-model training when impute_batch(n_jobs>1) imputes files in threads:
+# Model.save_model() names files by timestamp and the toolkit plots with pyplot, neither thread-safe.
+_IMPUTE_ML_LOCK = threading.Lock()
 
 
 def _with_gee_project_failover(method):
@@ -1521,15 +1524,16 @@ class ClimateFiller():
         model = None
         feature_columns = None
         if machine_learning_enabled:
-            model, feature_columns, performance = self._train_error_model(
-                column_to_fill_name,
-                source_series,
-                product,
-                train_ratio=self._ml_impute_config.get('train_ratio', 1),
-                model_name=self._ml_impute_config.get('model_name', 'xgboost'),
-                export_dataset=self._ml_impute_config.get('export_dataset', False),
-                **self._ml_impute_config.get('model_kwargs', {}),
-            )
+            with _IMPUTE_ML_LOCK:
+                model, feature_columns, performance = self._train_error_model(
+                    column_to_fill_name,
+                    source_series,
+                    product,
+                    train_ratio=self._ml_impute_config.get('train_ratio', 1),
+                    model_name=self._ml_impute_config.get('model_name', 'xgboost'),
+                    export_dataset=self._ml_impute_config.get('export_dataset', False),
+                    **self._ml_impute_config.get('model_kwargs', {}),
+                )
             if performance is not None:
                 print(
                     f"ML performance for {column_to_fill_name}: "
@@ -1979,7 +1983,7 @@ class ClimateFiller():
         ordered_columns = [out_name] + [col for col in df.columns if col != out_name]
         return df[ordered_columns]
 
-    def impute_batch(self, input_folder, output_folder, column_to_fill_list='ta', product='era5_land', machine_learning_enabled=False, train_ratio=1, model_name='xgboost', export_dataset=False, prefix=None, datetime_format='%Y-%m-%d %H:%M:%S', unit_dict=None, missing_data_value_dict=None, **kwargs):
+    def impute_batch(self, input_folder, output_folder, column_to_fill_list='ta', product='era5_land', machine_learning_enabled=False, train_ratio=1, model_name='xgboost', export_dataset=False, prefix=None, datetime_format='%Y-%m-%d %H:%M:%S', unit_dict=None, missing_data_value_dict=None, n_jobs=None, **kwargs):
         """
         Batch impute files from input_folder and save the imputed results to output_folder.
 
@@ -1997,16 +2001,27 @@ class ClimateFiller():
             unit_dict (dict or None): Optional variable->unit mapping passed to impute().
             missing_data_value_dict (dict or None): Optional column->missing-data marker mapping
                 passed to impute(), e.g. ``{'rs_mean': 0}``.
+            n_jobs (int or None): Number of files imputed at the same time, in threads.
+                None or 1 (default) processes the files one after another. Each file still
+                imputes its columns one after another.
 
         Returns:
-            list: Output file paths generated.
+            list: Output file paths generated, in input-file order.
 
         Notes:
             - Parquet/GeoParquet outputs preserve the original file CRS when available.
+            - With n_jobs > 1 a file that fails does not stop the others: every other file is
+              still imputed and written, then a single RuntimeError lists the failed files.
+              With n_jobs None or 1 the first failure is raised at once, as before.
+            - Downloads (Earth Engine, NASA POWER) are what run in parallel. ML error-model
+              training (machine_learning_enabled=True) runs one file at a time.
+            - Files whose stations share the same lon/lat read the same ERA5-Land cache files;
+              run such files with n_jobs=1, or in separate batches.
         """
         if not os.path.isdir(input_folder):
             raise ValueError(f"input_folder does not exist: {input_folder}")
         missing_data_value_dict = self._validate_missing_data_value_dict(missing_data_value_dict)
+        n_jobs = self._validate_n_jobs(n_jobs)
 
         self.check_directory_existance(output_folder)
 
@@ -2035,10 +2050,9 @@ class ClimateFiller():
             prefix,
         )
 
-        output_paths = []
-        file_iter = tqdm(files, total=len(files), desc="Batch impute", unit="file")
-        for filename in file_iter:
-            file_iter.set_postfix_str(filename)
+        init_lock = threading.Lock()
+
+        def _impute_one_file(filename):
             input_path = os.path.join(input_folder, filename)
             output_path = os.path.join(output_folder, filename)
 
@@ -2056,19 +2070,21 @@ class ClimateFiller():
                     f"Could not infer a datetime column for batch imputation from file: {input_path}"
                 )
 
-            imputer = self.__class__(
-                data_path=input_df,
-                datetime_column_name=detected_datetime_column,
-                datetime_format=datetime_format,
-                backend=self.backend,
-                lat=self._lat_column or self.lat,
-                lon=self._lon_column or self.lon,
-                tz_offset=self.tz_offset,
-                elevation=self.elevation,
-                artifact_folder=self.artifact_folder,
-                frequency=self.frequency,
-                doy_column_name=self.doy_column_name,
-            )
+            # Constructors initialize Earth Engine (global state): build one at a time.
+            with init_lock:
+                imputer = self.__class__(
+                    data_path=input_df,
+                    datetime_column_name=detected_datetime_column,
+                    datetime_format=datetime_format,
+                    backend=self.backend,
+                    lat=self._lat_column or self.lat,
+                    lon=self._lon_column or self.lon,
+                    tz_offset=self.tz_offset,
+                    elevation=self.elevation,
+                    artifact_folder=self.artifact_folder,
+                    frequency=self.frequency,
+                    doy_column_name=self.doy_column_name,
+                )
             imputer.impute(
                 column_to_fill_list=column_to_fill_list,
                 product=product,
@@ -2098,8 +2114,46 @@ class ClimateFiller():
                     imputer.data.set_dataframe(original_df)
             else:
                 self._save_dataframe_to_path(export_df, output_path)
-            output_paths.append(output_path)
             LOGGER.info("Imputed file saved: %s", output_path)
+            return output_path
+
+        n_workers = min(n_jobs or 1, len(files))
+        if n_workers <= 1:
+            output_paths = []
+            file_iter = tqdm(files, total=len(files), desc="Batch impute", unit="file")
+            for filename in file_iter:
+                file_iter.set_postfix_str(filename)
+                output_paths.append(_impute_one_file(filename))
+        else:
+            import concurrent.futures
+
+            print(f"[impute_batch] Parallel imputation: n_jobs={n_workers}, files={len(files)}")
+            outputs, failures = {}, {}
+            with concurrent.futures.ThreadPoolExecutor(max_workers=n_workers) as executor:
+                futures = {executor.submit(_impute_one_file, filename): filename for filename in files}
+                done_iter = tqdm(
+                    concurrent.futures.as_completed(futures),
+                    total=len(futures),
+                    desc=f"Batch impute (n_jobs={n_workers})",
+                    unit="file",
+                )
+                for future in done_iter:
+                    filename = futures[future]
+                    try:
+                        outputs[filename] = future.result()
+                    except Exception as exc:
+                        # One failed file must not stop the others: record it, raise at the end.
+                        failures[filename] = exc
+                        LOGGER.error("Batch impute failed for %s: %s", filename, exc)
+            output_paths = [outputs[filename] for filename in files if filename in outputs]
+            if failures:
+                details = "; ".join(
+                    f"{filename}: {type(exc).__name__}: {exc}" for filename, exc in sorted(failures.items())
+                )
+                raise RuntimeError(
+                    f"[impute_batch] {len(failures)} of {len(files)} file(s) failed; "
+                    f"the other {len(output_paths)} were written to {output_folder}. {details}"
+                ) from next(iter(failures.values()))
 
         LOGGER.info("Batch impute completed: %d output file(s)", len(output_paths))
         return output_paths
@@ -3293,6 +3347,18 @@ class ClimateFiller():
             )
 
         return self
+
+    @staticmethod
+    def _validate_n_jobs(n_jobs):
+        """Return n_jobs as an int >= 1, or None; raise ValueError otherwise."""
+        if n_jobs is None:
+            return None
+        if isinstance(n_jobs, bool) or not isinstance(n_jobs, (int, np.integer)):
+            raise TypeError(f"n_jobs must be an integer >= 1 or None, got {type(n_jobs).__name__}.")
+        n_jobs = int(n_jobs)
+        if n_jobs < 1:
+            raise ValueError("n_jobs must be >= 1 or None.")
+        return n_jobs
 
     def best_ml_model(self, column_to_fill_name, lon, lat, product, metric='rmse'):
         list_models = [
@@ -5462,7 +5528,8 @@ class ClimateFiller():
         
     def check_directory_existance(self, directory_path='data'):
         if not os.path.exists(directory_path):
-            os.makedirs(directory_path)
+            # exist_ok: parallel workers (impute_batch n_jobs) may create the same folder at once.
+            os.makedirs(directory_path, exist_ok=True)
             print(f"Directory created: {directory_path}")
 
     _COMPARE_SEASONS = {

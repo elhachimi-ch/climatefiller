@@ -1095,6 +1095,90 @@ def test_impute_accepts_multiple_columns_and_processes_each(monkeypatch):
     assert cf.data.get_dataframe().loc[pd.Timestamp('2020-01-01 00:00:00'), 'rs'] == 1.0
 
 
+def _write_batch_inputs(input_dir, names):
+    input_dir.mkdir()
+    for i, name in enumerate(names):
+        pd.DataFrame({
+            'date': ['2020-01-01 00:00:00', '2020-01-02 00:00:00'],
+            'ta': [np.nan, float(i)],
+        }).to_parquet(input_dir / name)
+
+
+def test_impute_batch_n_jobs_imputes_files_in_parallel(tmp_path, monkeypatch):
+    import threading
+    import time as _time
+
+    os.environ.setdefault('GEE_PROJECT', 'dummy')
+    names = [f'station_{i}.parquet' for i in range(6)]
+    input_dir, output_dir = tmp_path / 'input', tmp_path / 'output'
+    _write_batch_inputs(input_dir, names)
+
+    lock = threading.Lock()
+    state = {'running': 0, 'peak': 0, 'kwargs': []}
+
+    def fake_impute(self, column_to_fill_list=None, **kwargs):
+        with lock:
+            state['running'] += 1
+            state['peak'] = max(state['peak'], state['running'])
+            state['kwargs'].append(kwargs)
+        _time.sleep(0.1)
+        df = self.data.get_dataframe()
+        df['ta'] = df['ta'].fillna(99.0)
+        self.data.set_dataframe(df)
+        with lock:
+            state['running'] -= 1
+        return self
+
+    monkeypatch.setattr(ClimateFiller, 'impute', fake_impute)
+    cf = ClimateFiller(datetime_column_name='date', backend='local')
+    output_paths = cf.impute_batch(str(input_dir), str(output_dir), column_to_fill_list=['ta'], n_jobs=3)
+
+    assert output_paths == [os.path.join(str(output_dir), name) for name in names]  # input order
+    assert state['peak'] > 1  # files really ran at the same time
+    assert all('n_jobs' not in kwargs for kwargs in state['kwargs'])  # impute has no n_jobs
+    for name in names:
+        written = pd.read_parquet(output_dir / name)
+        assert written['ta'].iloc[0] == 99.0
+
+
+def test_impute_batch_n_jobs_writes_other_files_and_reports_failures(tmp_path, monkeypatch):
+    os.environ.setdefault('GEE_PROJECT', 'dummy')
+    names = ['a.parquet', 'b.parquet', 'c.parquet']
+    input_dir, output_dir = tmp_path / 'input', tmp_path / 'output'
+    _write_batch_inputs(input_dir, names)
+
+    def fake_impute(self, column_to_fill_list=None, **kwargs):
+        if self.data.get_dataframe()['ta'].iloc[1] == 1.0:  # b.parquet
+            raise ValueError('remote down')
+        return self
+
+    monkeypatch.setattr(ClimateFiller, 'impute', fake_impute)
+    cf = ClimateFiller(datetime_column_name='date', backend='local')
+
+    with pytest.raises(RuntimeError, match=r"1 of 3 file\(s\) failed.*b\.parquet: ValueError: remote down"):
+        cf.impute_batch(str(input_dir), str(output_dir), column_to_fill_list='ta', n_jobs=2)
+
+    assert (output_dir / 'a.parquet').exists()
+    assert (output_dir / 'c.parquet').exists()
+    assert not (output_dir / 'b.parquet').exists()
+
+    # Serial mode keeps the old behaviour: the first failure is raised as is.
+    with pytest.raises(ValueError, match='remote down'):
+        cf.impute_batch(str(input_dir), str(output_dir), column_to_fill_list='ta')
+
+
+def test_impute_batch_validates_n_jobs(tmp_path):
+    os.environ.setdefault('GEE_PROJECT', 'dummy')
+    input_dir = tmp_path / 'input'
+    _write_batch_inputs(input_dir, ['a.parquet'])
+    cf = ClimateFiller(datetime_column_name='date', backend='local')
+
+    with pytest.raises(ValueError, match='n_jobs must be >= 1'):
+        cf.impute_batch(str(input_dir), str(tmp_path / 'output'), column_to_fill_list='ta', n_jobs=0)
+    with pytest.raises(TypeError, match='n_jobs must be an integer'):
+        cf.impute_batch(str(input_dir), str(tmp_path / 'output'), column_to_fill_list='ta', n_jobs=2.5)
+
+
 def test_missing_data_checking_accepts_multiple_columns_and_returns_counts():
     os.environ.setdefault('GEE_PROJECT', 'dummy')
 
